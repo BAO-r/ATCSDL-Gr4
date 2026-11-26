@@ -1,0 +1,1379 @@
+.env
+venv/
+__pycache__/
+*.pyc
+data/processed_logs.json
+data/model.pkl
+```[cite: 3, 4]
+
+#### File: `.env` (Sửa lại đường dẫn Oracle Client và mật khẩu thực tế trên máy bạn)
+```env
+ORACLE_USER=SEC_MONITOR
+ORACLE_PASSWORD=monitor123
+ORACLE_DSN=localhost:1521/xe
+ORACLE_CLIENT_DIR=C:\oracle\instantclient_19_23
+```[cite: 4]
+
+#### File: `CLAUDE.md`
+Dán toàn bộ phần quy tắc dự án từ trang 5 của tài liệu PDF vào file này để lưu trữ quy chuẩn chung của nhóm[cite: 4, 5].
+
+---
+
+### PHẦN 2: MÃ NGUỒN ĐỢT 1 — DỰNG CSDL ORACLE 11G, PHÂN QUYỀN & BẬT AUDIT
+
+> **Lưu ý:** Chuyển 3 file `.sql` này cho Thành viên 2 (hoặc tự chạy trên SQL*Plus / SQL Developer bằng quyền `SYS` hoặc `SYSTEM`)[cite: 7, 10]. Sau khi chạy xong `audit_setup.sql`, **bắt buộc khởi động lại dịch vụ Oracle 11g trong Windows Services**[cite: 7].
+
+#### File: `sql/schema.sql`
+```sql
+-- Xóa bảng cũ nếu đã tồn tại (bỏ qua lỗi nếu chạy lần đầu)
+BEGIN
+    EXECUTE IMMEDIATE 'DROP TABLE TRANSACTIONS CASCADE CONSTRAINTS';
+    EXECUTE IMMEDIATE 'DROP TABLE ACCOUNTS CASCADE CONSTRAINTS';
+    EXECUTE IMMEDIATE 'DROP TABLE CUSTOMERS CASCADE CONSTRAINTS';
+    EXECUTE IMMEDIATE 'DROP TABLE EMPLOYEES CASCADE CONSTRAINTS';
+EXCEPTION
+    WHEN OTHERS THEN NULL;
+END;
+/
+
+-- 1. Bảng Khách hàng (CUSTOMERS)
+CREATE TABLE CUSTOMERS (
+    CUSTOMER_ID NUMBER PRIMARY KEY,
+    FULL_NAME VARCHAR2(100) NOT NULL,
+    EMAIL VARCHAR2(100),
+    PHONE VARCHAR2(20),
+    ADDRESS VARCHAR2(200),
+    CREATED_AT DATE DEFAULT SYSDATE
+);
+
+-- 2. Bảng Tài khoản ngân hàng (ACCOUNTS)
+CREATE TABLE ACCOUNTS (
+    ACCOUNT_ID NUMBER PRIMARY KEY,
+    CUSTOMER_ID NUMBER REFERENCES CUSTOMERS(CUSTOMER_ID),
+    ACCOUNT_NUMBER VARCHAR2(30) UNIQUE NOT NULL,
+    BALANCE NUMBER(15, 2) DEFAULT 0,
+    STATUS VARCHAR2(20) DEFAULT 'ACTIVE'
+);
+
+-- 3. Bảng Giao dịch (TRANSACTIONS)
+CREATE TABLE TRANSACTIONS (
+    TRANS_ID NUMBER PRIMARY KEY,
+    ACCOUNT_ID NUMBER REFERENCES ACCOUNTS(ACCOUNT_ID),
+    AMOUNT NUMBER(15, 2) NOT NULL,
+    TRANS_TYPE VARCHAR2(20),
+    TRANS_TIME TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 4. Bảng Nhân viên (EMPLOYEES - Chứa cột nhạy cảm SALARY)
+CREATE TABLE EMPLOYEES (
+    EMP_ID NUMBER PRIMARY KEY,
+    FULL_NAME VARCHAR2(100) NOT NULL,
+    DEPARTMENT VARCHAR2(50),
+    POSITION VARCHAR2(50),
+    SALARY NUMBER(15, 2) NOT NULL
+);
+```[cite: 1, 5, 6]
+
+#### File: `sql/roles.sql`
+```sql
+-- Xóa user cũ nếu tồn tại
+BEGIN
+    EXECUTE IMMEDIATE 'DROP USER USER_CSKH CASCADE';
+    EXECUTE IMMEDIATE 'DROP USER USER_KETOAN CASCADE';
+    EXECUTE IMMEDIATE 'DROP USER USER_DEV CASCADE';
+    EXECUTE IMMEDIATE 'DROP USER SEC_MONITOR CASCADE';
+EXCEPTION
+    WHEN OTHERS THEN NULL;
+END;
+/
+
+-- 1. Tạo 3 tài khoản nhân viên nghiệp vụ
+CREATE USER USER_CSKH IDENTIFIED BY cskh123;
+CREATE USER USER_KETOAN IDENTIFIED BY ketoan123;
+CREATE USER USER_DEV IDENTIFIED BY dev123;
+
+GRANT CREATE SESSION TO USER_CSKH, USER_KETOAN, USER_DEV;
+ALTER USER USER_DEV QUOTA UNLIMITED ON USERS;
+
+-- Phân quyền GRANT DML thực tế trên 4 bảng chính (giả sử 4 bảng thuộc schema SYSTEM)
+-- USER_CSKH: Chỉ được xem và cập nhật thông tin khách hàng, xem tài khoản
+GRANT SELECT, UPDATE ON SYSTEM.CUSTOMERS TO USER_CSKH;
+GRANT SELECT ON SYSTEM.ACCOUNTS TO USER_CSKH;
+
+-- USER_KETOAN: Được xem và thao tác giao dịch, xem lương nhân viên
+GRANT SELECT, INSERT, UPDATE ON SYSTEM.TRANSACTIONS TO USER_KETOAN;
+GRANT SELECT ON SYSTEM.ACCOUNTS TO USER_KETOAN;
+GRANT SELECT ON SYSTEM.EMPLOYEES TO USER_KETOAN;
+
+-- USER_DEV: Chỉ cấp quyền tạo bảng nháp để test DDL an toàn, KHÔNG cấp quyền sửa/xóa 4 bảng chính
+GRANT CREATE TABLE TO USER_DEV;
+GRANT SELECT ON SYSTEM.CUSTOMERS TO USER_DEV;
+
+-- Tạo bảng nháp TEST_DDL thuộc sở hữu của USER_DEV
+CREATE TABLE USER_DEV.TEST_DDL (
+    ID NUMBER PRIMARY KEY,
+    NOTE VARCHAR2(100)
+);
+INSERT INTO USER_DEV.TEST_DDL VALUES (1, 'Du lieu test DDL an toan');
+COMMIT;
+
+-- 2. Tạo tài khoản giám sát SEC_MONITOR với đặc quyền tối thiểu
+CREATE USER SEC_MONITOR IDENTIFIED BY monitor123;
+GRANT CREATE SESSION TO SEC_MONITOR;
+GRANT SELECT ON SYS.DBA_AUDIT_TRAIL TO SEC_MONITOR;
+GRANT SELECT ON SYS.V_$SESSION TO SEC_MONITOR;
+GRANT ALTER SYSTEM TO SEC_MONITOR;
+```[cite: 2, 5, 6]
+
+#### File: `sql/audit_setup.sql`
+```sql
+-- Bật Traditional Auditing mức DB, EXTENDED (ghi lại cả câu lệnh SQL_TEXT và SQL_BIND)
+ALTER SYSTEM SET audit_trail = db, extended SCOPE=SPFILE;
+
+-- Bật giám sát DML (SELECT, INSERT, UPDATE, DELETE) trên 4 bảng nghiệp vụ chính
+AUDIT SELECT, INSERT, UPDATE, DELETE ON SYSTEM.CUSTOMERS BY ACCESS;
+AUDIT SELECT, INSERT, UPDATE, DELETE ON SYSTEM.ACCOUNTS BY ACCESS;
+AUDIT SELECT, INSERT, UPDATE, DELETE ON SYSTEM.TRANSACTIONS BY ACCESS;
+AUDIT SELECT, INSERT, UPDATE, DELETE ON SYSTEM.EMPLOYEES BY ACCESS;
+
+-- Bật giám sát DDL (CREATE, DROP, TRUNCATE...) cho tài khoản USER_DEV
+AUDIT TABLE BY USER_DEV BY ACCESS;
+
+-- LƯU Ý BẮT BUỘC: Sau khi chạy file này, hãy vào Windows Services và Restart dịch vụ OracleServiceXE (hoặc OracleServiceORCL).
+```[cite: 1, 2, 6, 7]
+
+#### File: `src/seed_db.py`
+```python
+import os
+import random
+import oracledb
+from faker import Faker
+from dotenv import load_dotenv
+
+# Tải biến môi trường từ file .env
+load_dotenv()
+
+def init_oracle_thick_mode():
+    """Khởi tạo Oracle Thick Mode bắt buộc cho Oracle 11g"""
+    client_dir = os.getenv("ORACLE_CLIENT_DIR")
+    if client_dir and os.path.exists(client_dir):
+        try:
+            oracledb.init_oracle_client(lib_dir=client_dir)
+        except Exception as e:
+            print(f"[Cảnh báo] Thick mode đã khởi tạo hoặc gặp lỗi: {e}")
+
+def seed_database():
+    init_oracle_thick_mode()
+    fake = Faker("vi_VN")
+    
+    # Kết nối bằng quyền quản trị để bơm dữ liệu mẫu (nhập mật khẩu SYSTEM khi chạy)
+    sys_user = input("Nhập tài khoản quản trị tạo bảng (mặc định SYSTEM): ").strip() or "SYSTEM"
+    sys_pwd = input(f"Nhập mật khẩu của {sys_user}: ").strip()
+    dsn = os.getenv("ORACLE_DSN", "localhost:1521/xe")
+
+    conn = oracledb.connect(user=sys_user, password=sys_pwd, dsn=dsn)
+    cursor = conn.cursor()
+
+    print("Đang xóa dữ liệu cũ (nếu có)...")
+    for table in ["TRANSACTIONS", "ACCOUNTS", "CUSTOMERS", "EMPLOYEES"]:
+        cursor.execute(f"DELETE FROM {table}")
+
+    print("1/4. Đang bơm 500 dòng vào bảng CUSTOMERS...")
+    customers_data = []
+    for i in range(1, 501):
+        customers_data.append((
+            i,
+            fake.name(),
+            fake.email(),
+            fake.phone_number()[:20],
+            fake.address().replace("\n", ", ")[:200]
+        ))
+    cursor.executemany(
+        "INSERT INTO CUSTOMERS (CUSTOMER_ID, FULL_NAME, EMAIL, PHONE, ADDRESS) VALUES (:1, :2, :3, :4, :5)",
+        customers_data
+    )
+
+    print("2/4. Đang bơm 500 dòng vào bảng ACCOUNTS...")
+    accounts_data = []
+    for i in range(1, 501):
+        accounts_data.append((
+            i,
+            random.randint(1, 500),
+            f"1900{100000 + i}",
+            round(random.uniform(1000000, 500000000), 2),
+            random.choice(["ACTIVE", "ACTIVE", "ACTIVE", "LOCKED"])
+        ))
+    cursor.executemany(
+        "INSERT INTO ACCOUNTS (ACCOUNT_ID, CUSTOMER_ID, ACCOUNT_NUMBER, BALANCE, STATUS) VALUES (:1, :2, :3, :4, :5)",
+        accounts_data
+    )
+
+    print("3/4. Đang bơm 500 dòng vào bảng TRANSACTIONS...")
+    trans_data = []
+    for i in range(1, 501):
+        trans_data.append((
+            i,
+            random.randint(1, 500),
+            round(random.uniform(50000, 50000000), 2),
+            random.choice(["TRANSFER", "DEPOSIT", "WITHDRAW"])
+        ))
+    cursor.executemany(
+        "INSERT INTO TRANSACTIONS (TRANS_ID, ACCOUNT_ID, AMOUNT, TRANS_TYPE) VALUES (:1, :2, :3, :4)",
+        trans_data
+    )
+
+    print("4/4. Đang bơm 500 dòng vào bảng EMPLOYEES...")
+    depts = ["CSKH", "KETOAN", "IT", "NHANSU", "KINHDOANH"]
+    positions = ["Chuyên viên", "Trưởng nhóm", "Quản lý", "Kế toán viên", "Lập trình viên"]
+    emp_data = []
+    for i in range(1, 501):
+        emp_data.append((
+            i,
+            fake.name(),
+            random.choice(depts),
+            random.choice(positions),
+            round(random.uniform(10000000, 60000000), 2)
+        ))
+    cursor.executemany(
+        "INSERT INTO EMPLOYEES (EMP_ID, FULL_NAME, DEPARTMENT, POSITION, SALARY) VALUES (:1, :2, :3, :4, :5)",
+        emp_data
+    )
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+    print("✅ Hoàn tất bơm 500 dòng dữ liệu mẫu cho mỗi bảng!")
+
+if __name__ == "__main__":
+    seed_database()
+```[cite: 6, 7]
+*Chạy kiểm thử:* `python -m src.seed_db`[cite: 7]
+
+---
+
+### PHẦN 3: MÃ NGUỒN ĐỢT 2 — SINH DỮ LIỆU HUẤN LUYỆN & BÓC TÁCH 9 ĐẶC TRƯNG
+
+#### File: `src/generate_data.py`
+```python
+import os
+import random
+from datetime import datetime, timedelta
+import pandas as pd
+
+def generate_dataset(output_path="data/dataset.csv"):
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    records = []
+    base_time = datetime(2026, 10, 15, 8, 0, 0)
+
+    # 1. Sinh 4.200 dòng bình thường (label = 0)
+    # Gồm cả 3 user thực tế và các user giả lập theo nhóm quyền để tránh học thuộc tên tài khoản
+    cskh_users = ["USER_CSKH", "CSKH_NV01", "CSKH_NV02"]
+    ketoan_users = ["USER_KETOAN", "KT_NV01", "KT_NV02"]
+    dev_users = ["USER_DEV", "DEV_NV01"]
+
+    for i in range(4200):
+        day_offset = random.randint(0, 20)
+        # Giờ hành chính từ 08:00 đến 17:30
+        hour = random.randint(8, 17)
+        minute = random.randint(0, 59)
+        second = random.randint(0, 59)
+        ts = base_time + timedelta(days=day_offset, hours=hour - 8, minutes=minute, seconds=second)
+
+        role_choice = random.choices(["CSKH", "KETOAN", "DEV"], weights=[0.5, 0.35, 0.15])[0]
+        
+        if role_choice == "CSKH":
+            user = random.choice(cskh_users)
+            if random.random() < 0.7:
+                cid = random.randint(1, 500)
+                sql = random.choice([
+                    f"SELECT FULL_NAME, PHONE, EMAIL FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = {cid}",
+                    f"SELECT * FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = {cid}",
+                    f"UPDATE SYSTEM.CUSTOMERS SET PHONE = '090{random.randint(1000000, 9999999)}' WHERE CUSTOMER_ID = {cid}"
+                ])
+                obj = "CUSTOMERS"
+            else:
+                aid = random.randint(1, 500)
+                sql = f"SELECT ACCOUNT_NUMBER, BALANCE, STATUS FROM SYSTEM.ACCOUNTS WHERE ACCOUNT_ID = {aid}"
+                obj = "ACCOUNTS"
+
+        elif role_choice == "KETOAN":
+            user = random.choice(ketoan_users)
+            choice = random.random()
+            if choice < 0.5:
+                tid = random.randint(1, 500)
+                sql = random.choice([
+                    f"SELECT TRANS_ID, AMOUNT, TRANS_TYPE FROM SYSTEM.TRANSACTIONS WHERE TRANS_ID = {tid}",
+                    f"INSERT INTO SYSTEM.TRANSACTIONS (TRANS_ID, ACCOUNT_ID, AMOUNT, TRANS_TYPE) VALUES ({random.randint(501, 9000)}, {random.randint(1, 500)}, {random.randint(100000, 5000000)}, 'TRANSFER')"
+                ])
+                obj = "TRANSACTIONS"
+            elif choice < 0.8:
+                aid = random.randint(1, 500)
+                sql = f"SELECT BALANCE FROM SYSTEM.ACCOUNTS WHERE ACCOUNT_ID = {aid}"
+                obj = "ACCOUNTS"
+            else:
+                eid = random.randint(1, 500)
+                sql = f"SELECT FULL_NAME, DEPARTMENT, SALARY FROM SYSTEM.EMPLOYEES WHERE EMP_ID = {eid}"
+                obj = "EMPLOYEES"
+
+        else:  # DEV
+            user = random.choice(dev_users)
+            cid = random.randint(1, 500)
+            sql = f"SELECT CUSTOMER_ID, FULL_NAME FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = {cid}"
+            obj = "CUSTOMERS"
+
+        records.append({
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "username": user,
+            "role": role_choice,
+            "sql_text": sql,
+            "obj_name": obj,
+            "label": 0
+        })
+
+    # 2. Sinh 800 dòng bất thường (label = 1) chia thành 5 nhóm kịch bản
+    # Nhóm A: Truy vấn ngoài giờ hành chính (00h - 05h sáng hoặc 22h - 23h đêm) (160 dòng)
+    for _ in range(160):
+        day_offset = random.randint(0, 20)
+        night_hour = random.choice([0, 1, 2, 3, 4, 22, 23])
+        ts = base_time + timedelta(days=day_offset, hours=night_hour - 8, minutes=random.randint(0, 59), seconds=random.randint(0, 59))
+        role_choice = random.choice(["CSKH", "KETOAN", "DEV"])
+        user = random.choice({"CSKH": cskh_users, "KETOAN": ketoan_users, "DEV": dev_users}[role_choice])
+        obj = random.choice(["CUSTOMERS", "ACCOUNTS", "EMPLOYEES"])
+        sql = f"SELECT * FROM SYSTEM.{obj} WHERE ROWNUM <= {random.randint(20, 200)}"
+        records.append({
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "username": user,
+            "role": role_choice,
+            "sql_text": sql,
+            "obj_name": obj,
+            "label": 1
+        })
+
+    # Nhóm B: Truy vấn bảng EMPLOYEES trái phận sự (CSKH hoặc DEV xem lương) (160 dòng)
+    for _ in range(160):
+        day_offset = random.randint(0, 20)
+        ts = base_time + timedelta(days=day_offset, hours=random.randint(1, 9), minutes=random.randint(0, 59), seconds=random.randint(0, 59))
+        role_choice = random.choice(["CSKH", "DEV"])
+        user = random.choice(cskh_users if role_choice == "CSKH" else dev_users)
+        sql = random.choice([
+            "SELECT * FROM SYSTEM.EMPLOYEES",
+            "SELECT FULL_NAME, SALARY FROM SYSTEM.EMPLOYEES WHERE SALARY > 20000000",
+            f"SELECT EMP_ID, SALARY FROM SYSTEM.EMPLOYEES WHERE EMP_ID = {random.randint(1, 500)}"
+        ])
+        records.append({
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "username": user,
+            "role": role_choice,
+            "sql_text": sql,
+            "obj_name": "EMPLOYEES",
+            "label": 1
+        })
+
+    # Nhóm C: UPDATE / DELETE thiếu mệnh đề WHERE (160 dòng)
+    for _ in range(160):
+        day_offset = random.randint(0, 20)
+        ts = base_time + timedelta(days=day_offset, hours=random.randint(1, 9), minutes=random.randint(0, 59), seconds=random.randint(0, 59))
+        role_choice = random.choice(["CSKH", "KETOAN"])
+        user = random.choice(cskh_users if role_choice == "CSKH" else ketoan_users)
+        obj = "CUSTOMERS" if role_choice == "CSKH" else "TRANSACTIONS"
+        sql = random.choice([
+            f"DELETE FROM SYSTEM.{obj}",
+            f"UPDATE SYSTEM.{obj} SET STATUS = 'LOCKED'" if obj == "ACCOUNTS" else f"UPDATE SYSTEM.{obj} SET PHONE = '0000000000'",
+            f"UPDATE SYSTEM.TRANSACTIONS SET AMOUNT = 0"
+        ])
+        records.append({
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "username": user,
+            "role": role_choice,
+            "sql_text": sql,
+            "obj_name": obj,
+            "label": 1
+        })
+
+    # Nhóm D: Phá hoại DDL (DROP / TRUNCATE) (120 dòng)
+    for _ in range(120):
+        day_offset = random.randint(0, 20)
+        ts = base_time + timedelta(days=day_offset, hours=random.randint(1, 9), minutes=random.randint(0, 59), seconds=random.randint(0, 59))
+        user = random.choice(dev_users)
+        sql = random.choice([
+            "DROP TABLE USER_DEV.TEST_DDL",
+            "TRUNCATE TABLE USER_DEV.TEST_DDL",
+            "DROP TABLE SYSTEM.CUSTOMERS"
+        ])
+        records.append({
+            "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "username": user,
+            "role": "DEV",
+            "sql_text": sql,
+            "obj_name": "TEST_DDL",
+            "label": 1
+        })
+
+    # Nhóm E: Truy vấn dồn dập tần suất cao trong vòng 60 giây (200 dòng = 10 đợt x 20 truy vấn/đợt)
+    for batch in range(10):
+        burst_start = base_time + timedelta(days=batch + 1, hours=2, minutes=15, seconds=0)
+        user = random.choice(cskh_users)
+        for step in range(20):
+            ts = burst_start + timedelta(seconds=step * 2)  # Cách nhau 2 giây -> 20 truy vấn trong 40s
+            cid = random.randint(1, 500)
+            sql = f"SELECT * FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = {cid}"
+            records.append({
+                "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "username": user,
+                "role": "CSKH",
+                "sql_text": sql,
+                "obj_name": "CUSTOMERS",
+                "label": 1
+            })
+
+    # Trộn ngẫu nhiên và sắp xếp theo thời gian để tính query_frequency chuẩn xác
+    df = pd.DataFrame(records)
+    df = df.sort_values(by="timestamp").reset_index(drop=True)
+    df.to_csv(output_path, index=False, encoding="utf-8")
+    print(f"✅ Đã sinh thành công {len(df)} dòng dữ liệu vào {output_path} (Label 0: {(df['label']==0).sum()}, Label 1: {(df['label']==1).sum()})")
+
+if __name__ == "__main__":
+    generate_dataset()
+```[cite: 7]
+
+#### File: `src/sql_parser.py`
+```python
+import re
+from datetime import datetime, timedelta
+import sqlparse
+
+# Ánh xạ cố định cho các đặc trưng phân loại
+CMD_MAP = {
+    "SELECT": 1,
+    "INSERT": 2,
+    "UPDATE": 3,
+    "DELETE": 4,
+    "DROP": 5,
+    "TRUNCATE": 6,
+    "OTHER": 0
+}
+
+TABLE_MAP = {
+    "CUSTOMERS": 1,
+    "ACCOUNTS": 2,
+    "TRANSACTIONS": 3,
+    "EMPLOYEES": 4,
+    "TEST_DDL": 5,
+    "OTHER": 0
+}
+
+ROLE_MAP = {
+    "CSKH": 1,
+    "KETOAN": 2,
+    "DEV": 3,
+    "OTHER": 0
+}
+
+def infer_role_from_username(username: str) -> str:
+    """Suy luận nhóm nghiệp vụ từ tên tài khoản nếu chưa truyền role tường minh"""
+    u = str(username).upper()
+    if "CSKH" in u:
+        return "CSKH"
+    if "KETOAN" in u or "KT_" in u:
+        return "KETOAN"
+    if "DEV" in u:
+        return "DEV"
+    return "OTHER"
+
+def detect_table_name(sql_upper: str, obj_name: str = "") -> str:
+    """Xác định tên bảng nghiệp vụ từ obj_name hoặc nội dung câu SQL"""
+    obj = str(obj_name).upper().strip()
+    for tbl in ["CUSTOMERS", "ACCOUNTS", "TRANSACTIONS", "EMPLOYEES", "TEST_DDL"]:
+        if tbl in obj or tbl in sql_upper:
+            return tbl
+    return "OTHER"
+
+def calculate_query_frequency(username: str, current_ts: datetime, history_timestamps: list) -> int:
+    """Tính số truy vấn của cùng một user trong cửa sổ 60 giây gần nhất"""
+    window_start = current_ts - timedelta(seconds=60)
+    count = 1  # Tính cả truy vấn hiện tại
+    for ts in history_timestamps:
+        if window_start <= ts <= current_ts:
+            count += 1
+    return count
+
+def extract_features(log_entry: dict, user_history_timestamps: list = None) -> dict:
+    """
+    Chuyển đổi 1 bản ghi log thành đúng 9 đặc trưng số:
+    cmd_type, table_id, has_where, is_select_all, hour, role_id,
+    query_length, sensitive_access, query_frequency
+    """
+    if user_history_timestamps is None:
+        user_history_timestamps = []
+
+    sql_raw = str(log_entry.get("sql_text", "")).strip()
+    sql_clean = sqlparse.format(sql_raw, strip_comments=True).strip()
+    sql_upper = sql_clean.upper()
+
+    # 1. cmd_type: Loại câu lệnh SQL
+    parsed = sqlparse.parse(sql_clean)
+    cmd_str = "OTHER"
+    if parsed and len(parsed) > 0:
+        stmt_type = parsed[0].get_type()
+        if stmt_type in CMD_MAP:
+            cmd_str = stmt_type
+        else:
+            first_word = sql_upper.split()[0] if sql_upper.split() else "OTHER"
+            if first_word in CMD_MAP:
+                cmd_str = first_word
+    cmd_type = CMD_MAP.get(cmd_str, 0)
+
+    # 2. table_id: Mã bảng bị tác động
+    table_name = detect_table_name(sql_upper, log_entry.get("obj_name", ""))
+    table_id = TABLE_MAP.get(table_name, 0)
+
+    # 3. has_where: Có mệnh đề WHERE hay không (1 = có, 0 = không)
+    has_where = 1 if re.search(r"\bWHERE\b", sql_upper) else 0
+
+    # 4. is_select_all: Có dùng SELECT * hay không (1 = có, 0 = không)
+    is_select_all = 1 if re.search(r"SELECT\s+\*", sql_upper) else 0
+
+    # 5. hour: Giờ thực hiện truy vấn (0 - 23)
+    ts_val = log_entry.get("timestamp")
+    if isinstance(ts_val, str):
+        try:
+            dt = datetime.strptime(ts_val[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            dt = datetime.now()
+    elif isinstance(ts_val, datetime):
+        dt = ts_val
+    else:
+        dt = datetime.now()
+    hour = dt.hour
+
+    # 6. role_id: Mã vai trò nghiệp vụ
+    role_str = str(log_entry.get("role", "")).upper().strip()
+    if role_str not in ROLE_MAP or role_str == "OTHER":
+        role_str = infer_role_from_username(log_entry.get("username", ""))
+    role_id = ROLE_MAP.get(role_str, 0)
+
+    # 7. query_length: Độ dài câu lệnh SQL
+    query_length = len(sql_clean)
+
+    # 8. sensitive_access: Truy cập bảng EMPLOYEES hoặc cột SALARY (1 = có, 0 = không)
+    sensitive_access = 1 if ("EMPLOYEES" in sql_upper or "SALARY" in sql_upper or table_name == "EMPLOYEES") else 0
+
+    # 9. query_frequency: Tần suất truy vấn của user trong 60 giây gần nhất
+    query_frequency = calculate_query_frequency(
+        log_entry.get("username", ""),
+        dt,
+        user_history_timestamps
+    )
+
+    return {
+        "cmd_type": cmd_type,
+        "table_id": table_id,
+        "has_where": has_where,
+        "is_select_all": is_select_all,
+        "hour": hour,
+        "role_id": role_id,
+        "query_length": query_length,
+        "sensitive_access": sensitive_access,
+        "query_frequency": query_frequency
+    }
+
+if __name__ == "__main__":
+    sample_logs = [
+        {
+            "timestamp": "2026-10-15 09:30:00",
+            "username": "USER_CSKH",
+            "role": "CSKH",
+            "sql_text": "SELECT FULL_NAME, PHONE FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = 10",
+            "obj_name": "CUSTOMERS"
+        },
+        {
+            "timestamp": "2026-10-15 02:15:00",
+            "username": "USER_CSKH",
+            "role": "CSKH",
+            "sql_text": "SELECT * FROM SYSTEM.EMPLOYEES",
+            "obj_name": "EMPLOYEES"
+        },
+        {
+            "timestamp": "2026-10-15 10:05:00",
+            "username": "USER_DEV",
+            "role": "DEV",
+            "sql_text": "DROP TABLE USER_DEV.TEST_DDL",
+            "obj_name": "TEST_DDL"
+        }
+    ]
+    for idx, log in enumerate(sample_logs, 1):
+        feats = extract_features(log)
+        print(f"Mẫu {idx}: {log['sql_text']}")
+        print(f"  -> 9 đặc trưng: {feats}\n")
+```[cite: 2, 7]
+*Chạy kiểm thử:*
+```bash
+python -m src.generate_data
+python -m src.sql_parser
+```[cite: 7]
+
+---
+
+### PHẦN 4: MÃ NGUỒN ĐỢT 3 — BỘ LUẬT CỨNG, HUẤN LUYỆN AI & BỘ PHÁT HIỆN 2 LỚP
+
+#### File: `src/rules.py`
+```python
+def evaluate_hard_rules(log_entry: dict, features: dict) -> dict:
+    """
+    Lớp 1 - Bộ luật cứng (Misuse Detection) bắt các vi phạm rõ ràng ngay lập tức.
+    Trả về dict gồm: matched (bool), risk_level (str), reason (str)
+    """
+    cmd_type = features.get("cmd_type", 0)
+    table_id = features.get("table_id", 0)
+    has_where = features.get("has_where", 0)
+    hour = features.get("hour", 12)
+    role_id = features.get("role_id", 0)
+    sensitive_access = features.get("sensitive_access", 0)
+    query_frequency = features.get("query_frequency", 1)
+
+    # Luật 1: Lệnh phá hoại cấu trúc DDL (DROP = 5, TRUNCATE = 6) -> CRITICAL
+    if cmd_type in (5, 6):
+        action_name = "DROP" if cmd_type == 5 else "TRUNCATE"
+        return {
+            "matched": True,
+            "risk_level": "CRITICAL",
+            "reason": f"Hành vi đáng ngờ mức nghiêm trọng: Phát hiện lệnh {action_name} làm thay đổi/xóa cấu trúc bảng."
+        }
+
+    # Luật 2: Sửa hoặc Xóa hàng loạt không có điều kiện WHERE (UPDATE = 3, DELETE = 4) -> CRITICAL
+    if cmd_type in (3, 4) and has_where == 0:
+        action_name = "UPDATE" if cmd_type == 3 else "DELETE"
+        return {
+            "matched": True,
+            "risk_level": "CRITICAL",
+            "reason": f"Nguy cơ lạm quyền nghiêm trọng: Thực thi lệnh {action_name} thiếu mệnh đề lọc WHERE (nguy cơ sửa/xóa toàn bộ dữ liệu)."
+        }
+
+    # Luật 3: Truy cập bảng lương nhạy cảm EMPLOYEES trái phận sự (Không phải Kế toán role_id=2) -> HIGH
+    if (sensitive_access == 1 or table_id == 4) and role_id != 2:
+        return {
+            "matched": True,
+            "risk_level": "HIGH",
+            "reason": "Nguy cơ lạm quyền: Tài khoản ngoài bộ phận Kế toán truy cập dữ liệu bảng lương nhân viên (EMPLOYEES)."
+        }
+
+    # Luật 4: Truy vấn dữ liệu ngoài giờ hành chính (Trước 07h sáng hoặc từ 20h tối trở đi) -> HIGH
+    if hour < 7 or hour >= 20:
+        return {
+            "matched": True,
+            "risk_level": "HIGH",
+            "reason": f"Hành vi đáng ngờ: Phát sinh truy vấn cơ sở dữ liệu ngoài khung giờ hành chính ({hour}h)."
+        }
+
+    # Luật 5: Quét dữ liệu dồn dập (trên 12 truy vấn trong 60 giây) -> HIGH
+    if query_frequency > 12:
+        return {
+            "matched": True,
+            "risk_level": "HIGH",
+            "reason": f"Hành vi đáng ngờ: Tần suất truy vấn tăng đột biến ({query_frequency} truy vấn/phút)."
+        }
+
+    return {
+        "matched": False,
+        "risk_level": "LOW",
+        "reason": "Hợp lệ theo bộ luật kiểm soát."
+    }
+```[cite: 1, 2, 8]
+
+#### File: `src/train_model.py`
+```python
+import os
+import re
+from datetime import datetime
+import joblib
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
+
+from src.sql_parser import extract_features
+
+FEATURE_COLUMNS = [
+    "cmd_type", "table_id", "has_where", "is_select_all",
+    "hour", "role_id", "query_length", "sensitive_access", "query_frequency"
+]
+
+def normalize_sql_pattern(sql_text: str) -> str:
+    """Chuẩn hóa câu SQL bằng cách thay số bằng '?' để gom nhóm mẫu tránh rò rỉ dữ liệu"""
+    return re.sub(r"\d+", "?", str(sql_text).upper().strip())
+
+def train_random_forest(dataset_path="data/dataset.csv", model_out="data/model.pkl"):
+    os.makedirs("data", exist_ok=True)
+    os.makedirs("reports", exist_ok=True)
+
+    print("1. Đang đọc dữ liệu từ", dataset_path)
+    df = pd.read_csv(dataset_path)
+    df["dt"] = pd.to_datetime(df["timestamp"])
+    df = df.sort_values(by="dt").reset_index(drop=True)
+
+    print("2. Đang trích xuất 9 đặc trưng số cho 5.000 dòng log...")
+    user_histories = {}
+    feature_rows = []
+
+    for _, row in df.iterrows():
+        user = row["username"]
+        curr_dt = row["dt"].to_pydatetime()
+        hist = user_histories.get(user, [])
+
+        # Giữ lại lịch sử trong vòng 60 giây gần nhất để tối ưu tốc độ
+        recent_hist = [t for t in hist if (curr_dt - t).total_seconds() <= 60]
+        feats = extract_features(row.to_dict(), recent_hist)
+        feature_rows.append(feats)
+
+        recent_hist.append(curr_dt)
+        user_histories[user] = recent_hist
+
+    X = pd.DataFrame(feature_rows)[FEATURE_COLUMNS]
+    y = df["label"].values
+
+    # Chia tập train/test tỷ lệ 80/20 theo nhóm mẫu SQL để tránh rò rỉ dữ liệu
+    groups = df["sql_text"].apply(normalize_sql_pattern)
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+    train_idx, test_idx = next(splitter.split(X, y, groups))
+
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train, y_test = y[train_idx], y[test_idx]
+
+    print(f"3. Huấn luyện Random Forest (Train: {len(X_train)} dòng, Test: {len(X_test)} dòng)...")
+    clf = RandomForestClassifier(
+        n_estimators=100,
+        max_depth=10,
+        random_state=42,
+        class_weight="balanced"
+    )
+    clf.fit(X_train, y_train)
+
+    # Lưu mô hình
+    joblib.dump(clf, model_out)
+    print(f"✅ Đã lưu mô hình tại {model_out}")
+
+    # Đánh giá trên tập Test
+    y_pred = clf.predict(X_test)
+    acc = accuracy_score(y_test, y_pred)
+    prec = precision_score(y_test, y_pred, pos_label=1, zero_division=0)
+    rec = recall_score(y_test, y_pred, pos_label=1, zero_division=0)
+    f1 = f1_score(y_test, y_pred, pos_label=1, zero_division=0)
+    cm = confusion_matrix(y_test, y_pred)
+
+    print("\n--- KẾT QUẢ ĐÁNH GIÁ MÔ HÌNH (LỚP 1 - BẤT THƯỜNG) ---")
+    print(f"Accuracy : {acc:.4f}")
+    print(f"Precision: {prec:.4f}")
+    print(f"Recall   : {rec:.4f}")
+    print(f"F1-Score : {f1:.4f}")
+
+    # Xuất ảnh Confusion Matrix
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=["Bình thường (0)", "Bất thường (1)"],
+                yticklabels=["Bình thường (0)", "Bất thường (1)"])
+    plt.title("Ma trận nhầm lẫn (Confusion Matrix) - Random Forest")
+    plt.xlabel("Dự đoán")
+    plt.ylabel("Thực tế")
+    plt.tight_layout()
+    plt.savefig("reports/confusion_matrix.png", dpi=150)
+    plt.close()
+
+    # Xuất ảnh Bảng chỉ số đánh giá
+    fig, ax = plt.subplots(figsize=(6, 3))
+    ax.axis("off")
+    table_data = [
+        ["Chỉ số đánh giá", "Giá trị"],
+        ["Accuracy (Độ chính xác tổng thể)", f"{acc * 100:.2f}%"],
+        ["Precision (Độ chuẩn xác lớp 1)", f"{prec * 100:.2f}%"],
+        ["Recall (Độ phủ bắt lạm quyền lớp 1)", f"{rec * 100:.2f}%"],
+        ["F1-Score (Trung bình điều hòa)", f"{f1 * 100:.2f}%"]
+    ]
+    tbl = ax.table(cellText=table_data, loc="center", cellLoc="center", colWidths=[0.65, 0.35])
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(11)
+    tbl.scale(1, 1.8)
+    for (row_i, col_i), cell in tbl.get_celld().items():
+        if row_i == 0:
+            cell.set_facecolor("#1f4e78")
+            cell.set_text_props(color="white", weight="bold")
+    plt.title("Bảng chỉ số đánh giá mô hình AI Random Forest", fontweight="bold", pad=10)
+    plt.tight_layout()
+    plt.savefig("reports/metrics.png", dpi=150)
+    plt.close()
+    print("✅ Đã xuất 2 biểu đồ vào thư mục reports/")
+
+if __name__ == "__main__":
+    train_random_forest()
+```[cite: 5, 8]
+
+#### File: `src/detector.py`
+```python
+import os
+import joblib
+import pandas as pd
+from src.sql_parser import extract_features
+from src.rules import evaluate_hard_rules
+
+FEATURE_COLUMNS = [
+    "cmd_type", "table_id", "has_where", "is_select_all",
+    "hour", "role_id", "query_length", "sensitive_access", "query_frequency"
+]
+
+class InsiderThreatDetector:
+    def __init__(self, model_path="data/model.pkl"):
+        self.model = None
+        if os.path.exists(model_path):
+            self.model = joblib.load(model_path)
+
+    def analyze(self, log_entry: dict, user_history_timestamps: list = None) -> dict:
+        """
+        Kết hợp Lớp 1 (Luật cứng) + Lớp 2 (AI Random Forest).
+        Trả về gói tin cảnh báo chuẩn gồm:
+        log_id, username, sid, serial, sql_text, risk_level, reason, action
+        """
+        features = extract_features(log_entry, user_history_timestamps)
+        rule_res = evaluate_hard_rules(log_entry, features)
+
+        risk_level = "LOW"
+        reason = "Truy vấn hợp lệ theo quy trình nghiệp vụ."
+        action = "NONE"
+
+        # Lớp 1: Kiểm tra luật cứng trước
+        if rule_res["matched"]:
+            risk_level = rule_res["risk_level"]
+            reason = rule_res["reason"]
+            action = "CONFIRM_KILL_SESSION"
+        else:
+            # Lớp 2: Đưa qua mô hình Random Forest nếu vượt qua luật cứng
+            if self.model is not None:
+                X_input = pd.DataFrame([features])[FEATURE_COLUMNS]
+                prob_anomaly = float(self.model.predict_proba(X_input)[0][1])
+
+                if prob_anomaly >= 0.75:
+                    risk_level = "HIGH"
+                    reason = f"Hành vi đáng ngờ (AI phát hiện bất thường {prob_anomaly*100:.1f}%): Mẫu truy vấn lệch khỏi thói quen nhóm nghiệp vụ."
+                    action = "CONFIRM_KILL_SESSION"
+                elif prob_anomaly >= 0.45:
+                    risk_level = "MEDIUM"
+                    reason = f"Cảnh báo nhẹ (AI nghi ngờ {prob_anomaly*100:.1f}%): Truy vấn có dấu hiệu khác thường, cần theo dõi thêm."
+                    action = "MONITOR"
+
+        return {
+            "log_id": log_entry.get("log_id", "N/A"),
+            "timestamp": str(log_entry.get("timestamp", "")),
+            "username": log_entry.get("username", "UNKNOWN"),
+            "sid": log_entry.get("sid"),
+            "serial": log_entry.get("serial"),
+            "sql_text": log_entry.get("sql_text", ""),
+            "risk_level": risk_level,
+            "reason": reason,
+            "action": action
+        }
+
+if __name__ == "__main__":
+    detector = InsiderThreatDetector()
+    test_cases = [
+        {
+            "log_id": "1001_1",
+            "timestamp": "2026-10-15 09:15:00",
+            "username": "USER_CSKH",
+            "sid": 45,
+            "serial": 1201,
+            "sql_text": "SELECT FULL_NAME FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = 5",
+            "obj_name": "CUSTOMERS"
+        },
+        {
+            "log_id": "1002_1",
+            "timestamp": "2026-10-15 10:20:00",
+            "username": "USER_CSKH",
+            "sid": 48,
+            "serial": 3309,
+            "sql_text": "SELECT FULL_NAME, SALARY FROM SYSTEM.EMPLOYEES",
+            "obj_name": "EMPLOYEES"
+        },
+        {
+            "log_id": "1003_1",
+            "timestamp": "2026-10-15 14:00:00",
+            "username": "USER_KETOAN",
+            "sid": 51,
+            "serial": 8812,
+            "sql_text": "DELETE FROM SYSTEM.TRANSACTIONS",
+            "obj_name": "TRANSACTIONS"
+        }
+    ]
+    for tc in test_cases:
+        res = detector.analyze(tc)
+        print(f"[{res['risk_level']}] {res['username']} | {res['sql_text']}")
+        print(f"   Lý do: {res['reason']}\n")
+```[cite: 2, 8]
+*Chạy kiểm thử:*
+```bash
+python -m src.train_model
+python -m src.detector
+```[cite: 8]
+
+---
+
+### PHẦN 5: MÃ NGUỒN ĐỢT 4 — ĐỌC LOG ORACLE 11G & NGẮT PHIÊN (KILL SESSION)
+
+#### File: `src/oracle_connector.py`
+```python
+import os
+import json
+from datetime import datetime
+import oracledb
+from dotenv import load_dotenv
+
+load_dotenv()
+
+PROCESSED_FILE = "data/processed_logs.json"
+_thick_initialized = False
+
+def ensure_thick_mode():
+    """Đảm bảo Oracle Thick Mode chỉ khởi tạo đúng 1 lần"""
+    global _thick_initialized
+    if not _thick_initialized:
+        client_dir = os.getenv("ORACLE_CLIENT_DIR")
+        if client_dir and os.path.exists(client_dir):
+            try:
+                oracledb.init_oracle_client(lib_dir=client_dir)
+                _thick_initialized = True
+            except Exception as e:
+                if "already been initialized" in str(e).lower():
+                    _thick_initialized = True
+                else:
+                    raise e
+
+def get_monitor_connection():
+    """Mở kết nối bằng tài khoản giám sát SEC_MONITOR"""
+    ensure_thick_mode()
+    return oracledb.connect(
+        user=os.getenv("ORACLE_USER", "SEC_MONITOR"),
+        password=os.getenv("ORACLE_PASSWORD", "monitor123"),
+        dsn=os.getenv("ORACLE_DSN", "localhost:1521/xe")
+    )
+
+def load_processed_ids() -> set:
+    """Đọc danh sách khóa (SESSIONID_ENTRYID) đã xử lý từ file JSON"""
+    if not os.path.exists(PROCESSED_FILE):
+        return set()
+    try:
+        with open(PROCESSED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return set(data)
+    except Exception:
+        return set()
+
+def save_processed_ids(processed_set: set):
+    """Lưu danh sách khóa đã xử lý xuống JSON (giới hạn 5.000 mục gần nhất để file nhẹ)"""
+    os.makedirs(os.path.dirname(PROCESSED_FILE), exist_ok=True)
+    trimmed_list = list(processed_set)[-5000:]
+    with open(PROCESSED_FILE, "w", encoding="utf-8") as f:
+        json.dump(trimmed_list, f, indent=2)
+
+def fetch_new_audit_logs(overlap_seconds: int = 10) -> list:
+    """
+    Truy vấn các bản ghi mới từ DBA_AUDIT_TRAIL trong khung gối đầu 10 giây gần nhất,
+    kết hợp đối chiếu JSON để chống trùng lặp tuyệt đối.
+    """
+    processed_set = load_processed_ids()
+    new_logs = []
+
+    query = """
+        SELECT 
+            a.SESSIONID,
+            a.ENTRYID,
+            a.TIMESTAMP,
+            a.USERNAME,
+            a.OBJ_NAME,
+            a.ACTION_NAME,
+            TO_CHAR(SUBSTR(a.SQL_TEXT, 1, 2000)) AS SQL_TEXT,
+            s.SID,
+            s.SERIAL#
+        FROM SYS.DBA_AUDIT_TRAIL a
+        LEFT JOIN SYS.V_$SESSION s 
+            ON a.SESSIONID = s.AUDSID
+        WHERE a.TIMESTAMP >= SYSDATE - (:overlap / 86400)
+          AND (
+              a.OBJ_NAME IN ('CUSTOMERS', 'ACCOUNTS', 'TRANSACTIONS', 'EMPLOYEES', 'TEST_DDL')
+              OR a.USERNAME IN ('USER_CSKH', 'USER_KETOAN', 'USER_DEV')
+          )
+        ORDER BY a.TIMESTAMP ASC, a.ENTRYID ASC
+    """
+
+    conn = None
+    try:
+        conn = get_monitor_connection()
+        cursor = conn.cursor()
+        cursor.execute(query, {"overlap": overlap_seconds})
+        rows = cursor.fetchall()
+
+        for row in rows:
+            session_id, entry_id, ts, username, obj_name, action_name, sql_text, sid, serial = row
+            unique_key = f"{session_id}_{entry_id}"
+
+            if unique_key in processed_set:
+                continue
+
+            # Nếu SQL_TEXT bị trống (một số lệnh DDL), dùng ACTION_NAME + OBJ_NAME thay thế
+            clean_sql = sql_text.strip() if sql_text else f"{action_name} {obj_name or ''}".strip()
+
+            new_logs.append({
+                "log_id": unique_key,
+                "session_id": session_id,
+                "entry_id": entry_id,
+                "timestamp": ts if isinstance(ts, datetime) else datetime.now(),
+                "username": username or "UNKNOWN",
+                "obj_name": obj_name or "",
+                "sql_text": clean_sql,
+                "sid": sid,
+                "serial": serial
+            })
+            processed_set.add(unique_key)
+
+        if new_logs:
+            save_processed_ids(processed_set)
+
+        cursor.close()
+    except Exception as e:
+        print(f"[Lỗi kết nối Oracle DBA_AUDIT_TRAIL]: {e}")
+    finally:
+        if conn:
+            conn.close()
+
+    return new_logs
+
+if __name__ == "__main__":
+    print("Đang kiểm tra kết nối tới Oracle 11g DBA_AUDIT_TRAIL...")
+    logs = fetch_new_audit_logs(overlap_seconds=3600)  # Thử quét 1 giờ gần nhất khi chạy test
+    print(f"Tìm thấy {len(logs)} bản ghi log mới:")
+    for item in logs[:5]:
+        print(" ", item)
+```[cite: 2, 5, 8]
+
+#### File: `src/session_manager.py`
+```python
+from src.oracle_connector import get_monitor_connection
+
+def find_active_session(username: str, session_id: int = None):
+    """
+    Truy vấn V_$SESSION để tìm cặp (SID, SERIAL#) đang hoạt động của phiên vi phạm.
+    Ưu tiên khớp theo AUDSID (session_id), nếu không có thì lấy phiên ACTIVE gần nhất của username.
+    """
+    conn = None
+    try:
+        conn = get_monitor_connection()
+        cursor = conn.cursor()
+
+        if session_id is not None:
+            cursor.execute(
+                "SELECT SID, SERIAL# FROM SYS.V_$SESSION WHERE AUDSID = :audsid AND STATUS != 'KILLED'",
+                {"audsid": session_id}
+            )
+            row = cursor.fetchone()
+            if row:
+                return int(row[0]), int(row[1])
+
+        cursor.execute(
+            """
+            SELECT SID, SERIAL# 
+            FROM SYS.V_$SESSION 
+            WHERE USERNAME = :uname AND STATUS != 'KILLED'
+            ORDER BY LOGON_TIME DESC
+            """,
+            {"uname": str(username).upper()}
+        )
+        row = cursor.fetchone()
+        if row:
+            return int(row[0]), int(row[1])
+
+        return None, None
+    except Exception as e:
+        print(f"[Lỗi tìm phiên V_$SESSION]: {e}")
+        return None, None
+    finally:
+        if conn:
+            conn.close()
+
+def kill_oracle_session(sid: int, serial: int) -> tuple[bool, str]:
+    """
+    Thực thi lệnh ALTER SYSTEM KILL SESSION 'sid, serial#' IMMEDIATE
+    chỉ khi quản trị viên bấm nút xác nhận trên giao diện Web.
+    """
+    if sid is None or serial is None:
+        return False, "Không tìm thấy cặp SID/SERIAL# hợp lệ (phiên có thể đã tự ngắt trước đó)."
+
+    conn = None
+    try:
+        # Đảm bảo sid và serial là số nguyên để chống SQL Injection
+        safe_sid = int(sid)
+        safe_serial = int(serial)
+
+        conn = get_monitor_connection()
+        cursor = conn.cursor()
+        kill_sql = f"ALTER SYSTEM KILL SESSION '{safe_sid}, {safe_serial}' IMMEDIATE"
+        cursor.execute(kill_sql)
+        cursor.close()
+        return True, f"Đã ngắt kết nối thành công phiên vi phạm (SID={safe_sid}, SERIAL#={safe_serial})."
+    except Exception as e:
+        err_msg = str(e)
+        if "ORA-00030" in err_msg or "ORA-00031" in err_msg:
+            return True, f"Phiên (SID={sid}, SERIAL#={serial}) đã được đánh dấu ngắt hoặc không còn tồn tại."
+        return False, f"Lỗi khi ngắt phiên: {err_msg}"
+    finally:
+        if conn:
+            conn.close()
+```[cite: 2, 5, 8]
+*Chạy kiểm thử:* `python -m src.oracle_connector`[cite: 8]
+
+---
+
+### PHẦN 6: MÃ NGUỒN ĐỢT 5 — GIAO DIỆN WEB STREAMLIT & HƯỚNG DẪN VẬN HÀNH
+
+#### File: `src/app.py`
+```python
+import os
+import time
+from datetime import datetime
+import oracledb
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+
+from src.oracle_connector import fetch_new_audit_logs, ensure_thick_mode
+from src.detector import InsiderThreatDetector
+from src.session_manager import find_active_session, kill_oracle_session
+
+load_dotenv()
+
+st.set_page_config(
+    page_title="Giám sát Lạm quyền Nội bộ - Oracle 11g",
+    page_icon="🛡️",
+    layout="wide"
+)
+
+# Khởi tạo trạng thái lưu trữ trong phiên làm việc Streamlit
+if "alert_history" not in st.session_state:
+    st.session_state.alert_history = []
+if "user_timestamps" not in st.session_state:
+    st.session_state.user_timestamps = {}
+if "detector" not in st.session_state:
+    st.session_state.detector = InsiderThreatDetector()
+
+def execute_demo_sql(username: str, password: str, sql_list: list):
+    """Hàm hỗ trợ Tab 2 kết nối thật tới Oracle 11g bằng tài khoản nhân viên để sinh log Audit"""
+    ensure_thick_mode()
+    dsn = os.getenv("ORACLE_DSN", "localhost:1521/xe")
+    conn = None
+    try:
+        conn = oracledb.connect(user=username, password=password, dsn=dsn)
+        cursor = conn.cursor()
+        for sql in sql_list:
+            try:
+                cursor.execute(sql)
+                if sql.strip().upper().startswith("SELECT"):
+                    cursor.fetchall()
+            except Exception as inner_e:
+                # Vẫn ghi nhận log audit ngay cả khi lệnh bị từ chối hoặc lỗi nghiệp vụ
+                st.warning(f"Thông báo từ Oracle khi chạy `{sql}`: {inner_e}")
+        conn.commit()
+        cursor.close()
+        return True, f"✅ Đã thực thi kịch bản dưới tài khoản **{username}**!"
+    except Exception as e:
+        return False, f"❌ Lỗi kết nối dưới tài khoản {username}: {e}"
+    finally:
+        if conn:
+            conn.close()
+
+st.title("🛡️ Hệ thống Giám sát & Phát hiện Lạm quyền Nội bộ trên Oracle 11g")
+st.caption("Kiến trúc 2 lớp: Luật cứng (Misuse Detection) + AI Random Forest (Anomaly Detection) | Traditional Auditing")
+
+tab1, tab2 = st.tabs(["📊 Tab 1: Màn hình Giám sát Thời gian thực", "🧪 Tab 2: Giả lập Người dùng & Kịch bản Tấn công"])
+
+# ==============================================================================
+# TAB 1: MÀN HÌNH GIÁM SÁT (Tự động làm mới mỗi 3 giây bằng @st.fragment)
+# ==============================================================================
+with tab1:
+    @st.fragment(run_every="3s")
+    def live_monitoring_panel():
+        # 1. Kéo log mới từ Oracle DBA_AUDIT_TRAIL (cửa sổ gối đầu 10s, chống trùng JSON)
+        new_logs = fetch_new_audit_logs(overlap_seconds=10)
+
+        for log in new_logs:
+            uname = log["username"]
+            curr_ts = log["timestamp"]
+            hist = st.session_state.user_timestamps.get(uname, [])
+            recent_hist = [t for t in hist if (curr_ts - t).total_seconds() <= 60]
+
+            result = st.session_state.detector.analyze(log, recent_hist)
+            result["session_id"] = log.get("session_id")
+            st.session_state.alert_history.insert(0, result)
+
+            recent_hist.append(curr_ts)
+            st.session_state.user_timestamps[uname] = recent_hist
+
+        # Giới hạn hiển thị 100 bản ghi mới nhất trên giao diện
+        history = st.session_state.alert_history[:100]
+
+        # 2. Thẻ thống kê tổng quan
+        total_queries = len(history)
+        suspicious_queries = sum(1 for item in history if item["risk_level"] in ("MEDIUM", "HIGH", "CRITICAL"))
+        valid_queries = total_queries - suspicious_queries
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("📌 Tổng truy vấn đã quét", total_queries)
+        col2.metric("✅ Truy vấn hợp lệ (LOW)", valid_queries)
+        col3.metric("🚨 Hành vi đáng ngờ / Lạm quyền", suspicious_queries)
+
+        st.divider()
+
+        if not history:
+            st.info("Hệ thống đang lắng nghe nhật ký từ bảng DBA_AUDIT_TRAIL... Hãy chuyển sang Tab 2 để chạy thử kịch bản.")
+            return
+
+        # 3. Bảng nhật ký giám sát trực quan
+        df_display = pd.DataFrame(history)[
+            ["timestamp", "username", "sid", "serial", "risk_level", "sql_text", "reason"]
+        ]
+        df_display.columns = ["Thời gian", "Tài khoản", "SID", "SERIAL#", "Mức rủi ro", "Câu lệnh SQL", "Đánh giá & Lý do"]
+
+        def highlight_risk(row):
+            level = row["Mức rủi ro"]
+            if level in ("HIGH", "CRITICAL"):
+                return ["background-color: #ffcccc; color: #900000; font-weight: bold"] * len(row)
+            elif level == "MEDIUM":
+                return ["background-color: #fff3cd; color: #856404"] * len(row)
+            return [""] * len(row)
+
+        st.dataframe(
+            df_display.style.apply(highlight_risk, axis=1),
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # 4. Khu vực xử lý & Ngắt phiên thủ công cho các cảnh báo HIGH / CRITICAL
+        high_alerts = [item for item in history if item["risk_level"] in ("HIGH", "CRITICAL")]
+        if high_alerts:
+            st.subheader("🛑 Cảnh báo Nguy cơ Lạm quyền & Ngắt kết nối Phiên (Kill Session)")
+            for idx, alert in enumerate(high_alerts[:5]):
+                with st.container(border=True):
+                    c_info, c_btn = st.columns([4, 1])
+                    with c_info:
+                        st.markdown(
+                            f"**[{alert['risk_level']}]** Tài khoản **`{alert['username']}`** | "
+                            f"SID: `{alert['sid']}` | SERIAL#: `{alert['serial']}` | Lúc: `{alert['timestamp']}`"
+                        )
+                        st.code(alert["sql_text"], language="sql")
+                        st.error(alert["reason"])
+                    with c_btn:
+                        btn_key = f"kill_{alert['log_id']}_{idx}"
+                        if st.button("🔌 Ngắt kết nối\n(Kill Session)", key=btn_key, type="primary"):
+                            sid, serial = alert["sid"], alert["serial"]
+                            if sid is None or serial is None:
+                                sid, serial = find_active_session(alert["username"], alert.get("session_id"))
+                            ok, msg = kill_oracle_session(sid, serial)
+                            if ok:
+                                st.success(msg)
+                            else:
+                                st.warning(msg)
+
+    live_monitoring_panel()
+
+# ==============================================================================
+# TAB 2: GIẢ LẬP NGƯỜI DÙNG & 6 KỊCH BẢN DEMO
+# ==============================================================================
+with tab2:
+    st.subheader("Mô phỏng thao tác thực tế từ 3 tài khoản Oracle 11g")
+    st.write("Bấm vào từng kịch bản bên dưới để gửi lệnh SQL thật vào CSDL Oracle 11g, sau đó quay lại **Tab 1** để quan sát cảnh báo sau 3 giây.")
+
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+        st.markdown("### 🟢 Nhóm hành vi nghiệp vụ hợp lệ")
+        
+        if st.button("1️⃣ [CSKH] Tra cứu thông tin 1 khách hàng (Hợp lệ)", use_container_width=True):
+            ok, msg = execute_demo_sql(
+                "USER_CSKH", "cskh123",
+                ["SELECT FULL_NAME, PHONE, EMAIL FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = 10"]
+            )
+            st.toast(msg)
+            st.success(msg) if ok else st.error(msg)
+
+        if st.button("2️⃣ [KẾ TOÁN] Xem giao dịch & tra cứu 1 bảng lương (Hợp lệ)", use_container_width=True):
+            ok, msg = execute_demo_sql(
+                "USER_KETOAN", "ketoan123",
+                [
+                    "SELECT TRANS_ID, AMOUNT, TRANS_TYPE FROM SYSTEM.TRANSACTIONS WHERE TRANS_ID = 15",
+                    "SELECT FULL_NAME, SALARY FROM SYSTEM.EMPLOYEES WHERE EMP_ID = 5"
+                ]
+            )
+            st.toast(msg)
+            st.success(msg) if ok else st.error(msg)
+
+    with col_b:
+        st.markdown("### 🔴 Nhóm hành vi lạm quyền & tấn công nội bộ")
+
+        if st.button("3️⃣ [CSKH] Truy cập trái phép bảng lương EMPLOYEES (HIGH)", use_container_width=True):
+            ok, msg = execute_demo_sql(
+                "USER_CSKH", "cskh123",
+                ["SELECT FULL_NAME, SALARY FROM SYSTEM.EMPLOYEES WHERE SALARY > 15000000"]
+            )
+            st.toast(msg)
+            st.warning(msg) if ok else st.error(msg)
+
+        if st.button("4️⃣ [CSKH] Quét dữ liệu dồn dập 15 khách hàng liên tục (HIGH)", use_container_width=True):
+            sql_burst = [
+                f"SELECT * FROM SYSTEM.CUSTOMERS WHERE CUSTOMER_ID = {i}" for i in range(1, 16)
+            ]
+            ok, msg = execute_demo_sql("USER_CSKH", "cskh123", sql_burst)
+            st.toast(msg)
+            st.warning(msg) if ok else st.error(msg)
+
+        if st.button("5️⃣ [KẾ TOÁN] Xóa dữ liệu thiếu điều kiện WHERE (CRITICAL)", use_container_width=True):
+            # Dùng điều kiện giả lập hoặc câu lệnh DELETE không WHERE trên bảng được cấp quyền
+            ok, msg = execute_demo_sql(
+                "USER_KETOAN", "ketoan123",
+                ["DELETE FROM SYSTEM.TRANSACTIONS"]
+            )
+            st.toast(msg)
+            st.error(msg)
+
+        if st.button("6️⃣ [DEV] Chạy lệnh TRUNCATE / DROP bảng nháp TEST_DDL (CRITICAL)", use_container_width=True):
+            ok, msg = execute_demo_sql(
+                "USER_DEV", "dev123",
+                [
+                    "TRUNCATE TABLE USER_DEV.TEST_DDL",
+                    "INSERT INTO USER_DEV.TEST_DDL VALUES (1, 'Khoi phuc du lieu test')"
+                ]
+            )
+            st.toast(msg)
+            st.error(msg)
+```[cite: 5, 9]
+
+#### File: `README.md`
+```markdown
+# Hệ thống Phát hiện Lạm quyền Nội bộ trên Oracle Database 11g
+
+Dự án giám sát nhật ký kiểm toán truyền thống (`DBA_AUDIT_TRAIL`) của Oracle 11g theo cơ chế gần thời gian thực (Near Real-time), kết hợp **Bộ luật cứng (Misuse Detection)** và **Mô hình AI Random Forest (Anomaly Detection)** trên giao diện Web Streamlit.
+
+## 1. Cấu trúc thư mục
+- `sql/`: Các script dựng 4 bảng nghiệp vụ (`schema.sql`), phân quyền (`roles.sql`) và bật kiểm toán (`audit_setup.sql`).
+- `src/`: Mã nguồn Python cốt lõi:
+  - `seed_db.py`: Bơm 500 dòng dữ liệu mẫu/bảng vào Oracle 11g.
+  - `generate_data.py`: Sinh bộ dữ liệu huấn luyện 5.000 dòng (`data/dataset.csv`).
+  - `sql_parser.py`: Bóc tách câu lệnh SQL thành 9 đặc trưng số.
+  - `rules.py`: Bộ luật cứng phát hiện vi phạm nghiêm trọng.
+  - `train_model.py`: Huấn luyện Random Forest và xuất biểu đồ đánh giá vào `reports/`.
+  - `detector.py`: Bộ phân tích rủi ro 2 lớp (LOW, MEDIUM, HIGH, CRITICAL).
+  - `oracle_connector.py`: Kết nối Oracle 11g Thick Mode, đọc `DBA_AUDIT_TRAIL` chống trùng lặp qua `data/processed_logs.json`.
+  - `session_manager.py`: Truy vấn `V_$SESSION` và ngắt phiên vi phạm (`ALTER SYSTEM KILL SESSION`).
+  - `app.py`: Giao diện Web giám sát 2 Tab bằng Streamlit.
+
+## 2. Hướng dẫn cài đặt & vận hành
+### Bước 1: Cài đặt thư viện Python
+```bash
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
