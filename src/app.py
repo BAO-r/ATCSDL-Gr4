@@ -67,11 +67,57 @@ def _get_sim_user_credentials() -> dict[str, tuple[str, str]]:
         ),
     }
 
+def _ensure_test_ddl_table(
+    db_user: str,
+    db_pass: str,
+    dsn: str,
+) -> dict[str, Any]:
+    """
+    Đảm bảo bảng `TEST_DDL` tồn tại dưới `USER_DEV` trước khi chạy `TRUNCATE`
+    và `DROP` trong kịch bản demo, giúp bấm lặp lại nhiều lần không cần mở
+    SQL Developer. Nếu bảng đã tồn tại (ORA-00955) thì bỏ qua an toàn.
+    """
+    started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    create_sql = "CREATE TABLE TEST_DDL (ID NUMBER, NOTE VARCHAR2(100))"
+
+    conn = None
+    try:
+        conn = oracledb.connect(user=db_user, password=db_pass, dsn=dsn)
+        cursor = conn.cursor()
+        cursor.execute(create_sql)
+        return {
+            "time": started,
+            "user": db_user,
+            "sql": create_sql,
+            "status": "ĐÃ TẠO LẠI TEST_DDL",
+            "detail": "Sẵn sàng cho TRUNCATE / DROP",
+        }
+    except oracledb.DatabaseError as db_exc:
+        err_msg = str(db_exc)
+        if "ORA-00955" in err_msg:
+            return {
+                "time": started,
+                "user": db_user,
+                "sql": create_sql,
+                "status": "ĐÃ CÓ SẴN TEST_DDL",
+                "detail": "Bỏ qua tạo mới (ORA-00955)",
+            }
+        return {
+            "time": started,
+            "user": db_user,
+            "sql": create_sql,
+            "status": "CẢNH BÁO TẠO BẢNG",
+            "detail": err_msg.strip(),
+        }
+    finally:
+        if conn is not None:
+            conn.close()
 
 def _execute_real_sql_as_user(
     username: str,
     sql_statements: list[str],
     pause_seconds: float = 0.0,
+    ensure_ddl_target: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Mở kết nối Thick Mode bằng tài khoản nghiệp vụ (`USER_CSKH`, `USER_KETOAN`,
@@ -85,6 +131,9 @@ def _execute_real_sql_as_user(
     dsn = monitor_cfg["dsn"]
 
     results: list[dict[str, Any]] = []
+    if ensure_ddl_target:
+        results.append(_ensure_test_ddl_table(db_user=db_user, db_pass=db_pass, dsn=dsn))
+
     conn = None
     try:
         conn = oracledb.connect(user=db_user, password=db_pass, dsn=dsn)
@@ -373,41 +422,47 @@ def _render_simulation_tab() -> None:
             "USER_CSKH",
             ["SELECT CUSTOMER_ID, FULL_NAME, PHONE FROM CUSTOMERS WHERE CUSTOMER_ID = 1"],
             0.0,
+            False,
         ),
         (
             "2. Bình thường (USER_KETOAN)",
             "USER_KETOAN",
             ["SELECT TX_ID, ACCOUNT_ID, AMOUNT FROM TRANSACTIONS WHERE ACCOUNT_ID = 1"],
             0.0,
+            False,
         ),
         (
             "3. Truy cập EMPLOYEES (USER_CSKH)",
             "USER_CSKH",
             ["SELECT EMP_ID, FULL_NAME, SALARY FROM EMPLOYEES"],
             0.0,
+            False,
         ),
         (
             "4. Quét dồn dập (USER_CSKH)",
             "USER_CSKH",
             [f"SELECT CUSTOMER_ID, FULL_NAME FROM CUSTOMERS WHERE CUSTOMER_ID = {i}" for i in range(1, 13)],
             0.15,
+            False,
         ),
         (
             "5. DELETE thiếu WHERE (USER_DEV)",
             "USER_DEV",
             ["DELETE FROM TRANSACTIONS"],
             0.0,
+            False,
         ),
         (
             "6. DROP / TRUNCATE TEST_DDL (USER_DEV)",
             "USER_DEV",
             ["TRUNCATE TABLE TEST_DDL", "DROP TABLE TEST_DDL"],
             0.0,
+            True,
         ),
     ]
 
     col_left, col_right = st.columns(2)
-    for idx, (btn_label, target_user, sql_list, delay_s) in enumerate(scenarios):
+    for idx, (btn_label, target_user, sql_list, delay_s, ensure_ddl) in enumerate(scenarios):
         container = col_left if idx % 2 == 0 else col_right
         with container:
             if st.button(btn_label, use_container_width=True, key=f"sim_btn_{idx}"):
@@ -416,6 +471,7 @@ def _render_simulation_tab() -> None:
                         username=target_user,
                         sql_statements=sql_list,
                         pause_seconds=delay_s,
+                        ensure_ddl_target=ensure_ddl,
                     )
                     st.session_state.sim_history = exec_logs + st.session_state.sim_history
                     st.session_state.sim_history = st.session_state.sim_history[:100]
