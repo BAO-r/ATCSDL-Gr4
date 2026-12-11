@@ -9,14 +9,20 @@ Cách chạy kiểm thử từ thư mục gốc dự án:
     python -m src.detector
 """
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime
 import os
 from typing import Any, Union
 import joblib
 import pandas as pd
 
-from src.rules import VALID_RISK_LEVELS, evaluate_sql_rules
+from src.rules import (
+    FREQ_THRESHOLD,
+    FREQ_WINDOW_SECONDS,
+    VALID_RISK_LEVELS,
+    evaluate_frequency_rule,
+    evaluate_sql_rules,
+)
 from src.sql_parser import (
     FEATURE_COLUMNS,
     QueryFrequencyTracker,
@@ -42,6 +48,10 @@ class DetectionResult:
     rule_level: str
     reason: str
     features: dict[str, int]
+    query_frequency: int = 0
+    freq_rule_matched: bool = False
+    freq_rule_status: str = ""
+    freq_details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -53,10 +63,11 @@ class InsiderMisuseDetector:
     def __init__(
         self,
         model_path: str = MODEL_PATH,
-        window_seconds: int = 60,
+        window_seconds: int = FREQ_WINDOW_SECONDS,
         freq_tracker: QueryFrequencyTracker | None = None,
     ) -> None:
         self.model_path = model_path
+        self.window_seconds = window_seconds
         self.freq_tracker = freq_tracker or QueryFrequencyTracker(
             window_seconds=window_seconds
         )
@@ -126,6 +137,7 @@ class InsiderMisuseDetector:
         role: str,
         obj_name: str,
         features: dict[str, int],
+        freq_status: str,
     ) -> str:
         """Tạo lời giải thích tiếng Việt rõ ràng dùng thuật ngữ 'Hành vi đáng ngờ' / 'Nguy cơ lạm quyền'."""
         parts: list[str] = []
@@ -133,25 +145,27 @@ class InsiderMisuseDetector:
             parts.extend(rule_reasons)
 
         target_obj = obj_name or f"table_id={features.get('table_id', 0)}"
-        freq_60s = features.get("query_frequency", 1)
+        freq_60s = features.get("query_frequency", 0)
 
         if ai_prob >= 0.50:
             parts.append(
                 f"Mô hình AI nhận diện hành vi đáng ngờ (xác suất bất thường {ai_prob:.1%}) "
                 f"với tài khoản '{username or 'UNKNOWN'}' (role={role or 'N/A'}, "
-                f"bảng={target_obj}, tần suất 60s={freq_60s})."
+                f"bảng={target_obj}, {freq_status})."
             )
         elif not rule_triggered:
             if risk_level == "LOW":
                 parts.append(
                     f"Hành vi bình thường: tài khoản '{username or 'UNKNOWN'}' thực hiện truy vấn "
-                    f"phù hợp phân quyền (xác suất bất thường AI: {ai_prob:.1%})."
+                    f"phù hợp phân quyền ({freq_status}; xác suất bất thường AI: {ai_prob:.1%})."
                 )
             else:
                 parts.append(
                     f"Hành vi đáng ngờ ở mức {risk_level} theo đánh giá kết hợp "
-                    f"(xác suất bất thường AI: {ai_prob:.1%})."
+                    f"({freq_status}; xác suất bất thường AI: {ai_prob:.1%})."
                 )
+        elif freq_status and freq_status not in " ".join(parts):
+            parts.append(f"Luật tần suất: {freq_status} (số lượt={freq_60s}).")
 
         if risk_level in ("HIGH", "CRITICAL") and "lạm quyền" not in " ".join(parts).lower():
             parts.append(
@@ -168,8 +182,12 @@ class InsiderMisuseDetector:
         username: str = "",
         role: str = "",
         obj_name: str = "",
+        query_frequency: int | None = None,
     ) -> DetectionResult:
-        """Phân tích một truy vấn SQL và trả về `DetectionResult`."""
+        """
+        Phân tích một truy vấn SQL và trả về `DetectionResult` kèm kết quả
+        luật tần suất đã xét ngay tại thời điểm này để giao diện dùng lại.
+        """
         ts_str = (
             timestamp.strftime("%Y-%m-%d %H:%M:%S")
             if isinstance(timestamp, datetime)
@@ -185,6 +203,20 @@ class InsiderMisuseDetector:
             freq_tracker=self.freq_tracker,
         )
 
+        # Nếu caller truyền sẵn query_frequency (theo đúng mốc thời điểm sự kiện),
+        # dùng trực tiếp giá trị đó và ghi đè vào features để bộ luật xét nhất quán.
+        if query_frequency is not None:
+            resolved_freq = max(0, int(query_frequency))
+            features["query_frequency"] = resolved_freq
+        else:
+            resolved_freq = int(features.get("query_frequency", 0) or 0)
+
+        freq_eval = evaluate_frequency_rule(
+            query_frequency=resolved_freq,
+            threshold=FREQ_THRESHOLD,
+            window_seconds=self.window_seconds,
+        )
+
         rule_eval = evaluate_sql_rules(
             sql_text=sql_text,
             features=features,
@@ -197,6 +229,10 @@ class InsiderMisuseDetector:
         risk_level = self._combine_risk_level(rule_eval.risk_level, ai_prob)
         is_anomaly = 1 if risk_level in ("MEDIUM", "HIGH", "CRITICAL") else 0
 
+        freq_matched = bool(rule_eval.freq_rule_matched or freq_eval["freq_rule_matched"])
+        freq_status = rule_eval.freq_rule_status or freq_eval["freq_rule_status"]
+        freq_count = int(rule_eval.query_frequency or freq_eval["query_frequency"])
+
         reason = self._build_reason(
             risk_level=risk_level,
             rule_reasons=rule_eval.reasons,
@@ -206,6 +242,7 @@ class InsiderMisuseDetector:
             role=role,
             obj_name=obj_name,
             features=features,
+            freq_status=freq_status,
         )
 
         return DetectionResult(
@@ -220,6 +257,10 @@ class InsiderMisuseDetector:
             rule_level=rule_eval.risk_level,
             reason=reason,
             features=features,
+            query_frequency=freq_count,
+            freq_rule_matched=freq_matched,
+            freq_rule_status=freq_status,
+            freq_details=freq_eval,
         )
 
 
@@ -285,6 +326,7 @@ def _run_sample_tests() -> None:
             f"Kết quả   : risk_level={res.risk_level} | is_anomaly={res.is_anomaly} "
             f"| ai_prob={res.ai_prob:.4f} | rule_level={res.rule_level}"
         )
+        print(f"Luật tần suất: freq={res.query_frequency} | matched={res.freq_rule_matched} | {res.freq_rule_status}")
         print(f"Lý do     : {res.reason}")
 
 
