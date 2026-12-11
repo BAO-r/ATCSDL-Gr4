@@ -2,12 +2,13 @@
 File: src/app.py
 Mục đích: Giao diện Web giám sát và mô phỏng phát hiện lạm quyền nội bộ trên
           Oracle Database 11g bằng Streamlit (`streamlit run src/app.py`):
-          - Tab 1 (Giám sát): 3 thẻ thống kê + bảng log tự động làm mới mỗi 3s
+- Tab 1 (Giám sát): 3 thẻ thống kê + bảng log tự động làm mới mỗi 3s
             bằng `@st.fragment(run_every="3s")` gọi `oracle_connector.py` và
             `detector.py`, tô nổi bật `HIGH`/`CRITICAL` kèm lý do tiếng Việt,
-            hiển thị `SID`, `SERIAL#` và nút xác nhận ngắt kết nối gọi
+            hiển thị `log_key`, `returncode`, số lượt (60s), trạng thái khớp
+            luật tần suất, `SID`, `SERIAL#` và nút xác nhận ngắt kết nối gọi
             `session_manager.py`.
-          - Tab 2 (Giả lập người dùng & tấn công): 6 nút bấm thực thi lệnh SQL
+- Tab 2 (Giả lập người dùng & tấn công): 6 nút bấm thực thi lệnh SQL
             thật qua `USER_CSKH`, `USER_KETOAN`, `USER_DEV` (thao tác bình thường,
             truy cập `EMPLOYEES`, quét dồn dập, `DELETE` thiếu `WHERE`,
             `DROP`/`TRUNCATE` trên `TEST_DDL`).
@@ -37,6 +38,7 @@ from src.oracle_connector import (
     ensure_thick_mode,
     get_oracle_monitor_config,
 )
+from src.rules import FREQ_THRESHOLD, FREQ_WINDOW_SECONDS, evaluate_frequency_rule
 from src.session_manager import SessionManager
 
 st.set_page_config(
@@ -66,6 +68,7 @@ def _get_sim_user_credentials() -> dict[str, tuple[str, str]]:
             os.getenv("ORACLE_PASSWORD_DEV", "Dev@123456").strip(),
         ),
     }
+
 
 def _ensure_test_ddl_table(
     db_user: str,
@@ -112,6 +115,7 @@ def _ensure_test_ddl_table(
     finally:
         if conn is not None:
             conn.close()
+
 
 def _execute_real_sql_as_user(
     username: str,
@@ -195,6 +199,10 @@ def _init_state() -> None:
         st.session_state.sim_history = []
     if "last_kill_message" not in st.session_state:
         st.session_state.last_kill_message = ""
+    if "user_freq_history" not in st.session_state:
+        # Lưu các mốc thời điểm (naive datetime) theo từng tài khoản để tính
+        # chính xác query_frequency trong cửa sổ FREQ_WINDOW_SECONDS tại thời điểm sự kiện.
+        st.session_state.user_freq_history = {}
 
 
 def _resolve_session_pair(
@@ -210,8 +218,49 @@ def _resolve_session_pair(
     return "-", "-"
 
 
-def _poll_and_analyze_logs() -> None:
-    """Đọc audit log mới từ Oracle 11g (gối đầu 10s), phân tích qua detector và gắn SID/SERIAL#."""
+def _parse_event_timestamp(raw_ts: Any) -> datetime:
+    """Chuẩn hóa timestamp sự kiện về naive datetime để so sánh cửa sổ 60s nhất quán."""
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(str(raw_ts))
+            return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+        except ValueError:
+            pass
+    return datetime.now()
+
+
+def _compute_frequency_at_event(username: str, event_dt: datetime) -> dict[str, Any]:
+    """
+    Tính số lượt truy vấn của `username` trong cửa sổ `FREQ_WINDOW_SECONDS`
+    tính tới đúng thời điểm `event_dt` và đánh giá trạng thái khớp luật tần suất
+    ngay tại thời điểm xét luật.
+    """
+    norm_user = (username or "").strip().upper()
+    history_map: dict[str, list[datetime]] = st.session_state.user_freq_history
+    user_times = history_map.setdefault(norm_user, [])
+
+    user_times.append(event_dt)
+    user_times.sort()
+    cutoff = event_dt - timedelta(seconds=FREQ_WINDOW_SECONDS)
+    user_times[:] = [t for t in user_times if t >= cutoff]
+
+    freq_count = len(user_times)
+    freq_eval = evaluate_frequency_rule(
+        query_frequency=freq_count,
+        threshold=FREQ_THRESHOLD,
+        window_seconds=FREQ_WINDOW_SECONDS,
+    )
+    return freq_eval
+
+
+def _poll_and_analyze_and_score_logs() -> None:
+    """
+    Đọc audit log mới từ Oracle 11g (gối đầu 10s), tính tần suất cho từng
+    tài khoản tại thời điểm sự kiện, xét luật + mô hình ngay tại chỗ và lưu
+    kèm `log_key`, `returncode`, số lượt và trạng thái khớp luật tần suất.
+    """
     connector: OracleAuditConnector = st.session_state.connector
     detector: InsiderMisuseDetector = st.session_state.detector
     session_mgr: SessionManager = st.session_state.session_manager
@@ -223,28 +272,63 @@ def _poll_and_analyze_logs() -> None:
     )
     st.session_state.last_scan_time = next_anchor
 
-    for item in new_logs:
+    if not new_logs:
+        return
+
+    # Sắp xếp theo thời điểm tăng dần và (sessionid, entryid) để đếm tần suất đúng thứ tự
+    ordered_logs = sorted(
+        new_logs,
+        key=lambda r: (
+            _parse_event_timestamp(r.get("timestamp")),
+            str(r.get("sessionid", "")),
+            str(r.get("entryid", "")),
+        ),
+    )
+
+    for item in ordered_logs:
+        norm_user = str(item.get("username", "")).strip().upper()
+        event_dt = _parse_event_timestamp(item.get("timestamp"))
+        ts_display = event_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        freq_eval = _compute_frequency_at_event(username=norm_user, event_dt=event_dt)
+        freq_count = int(freq_eval["query_frequency"])
+
         det = detector.detect(
-            sql_text=item["sql_text"],
-            timestamp=item["timestamp"],
-            username=item["username"],
-            role=item["role"],
-            obj_name=item["obj_name"],
+            sql_text=item.get("sql_text", ""),
+            timestamp=event_dt,
+            username=norm_user,
+            role=item.get("role", ""),
+            obj_name=item.get("obj_name", ""),
+            query_frequency=freq_count,
         )
-        sid_str, serial_str = _resolve_session_pair(session_mgr, item["username"])
+
+        # Lấy kết quả luật tần suất đã đánh giá ngay lúc xét luật (tránh đếm lại trên UI)
+        final_freq = int(det.query_frequency if det.query_frequency else freq_count)
+        final_freq_matched = bool(det.freq_rule_matched or freq_eval["freq_rule_matched"])
+        final_freq_status = det.freq_rule_status or freq_eval["freq_rule_status"]
+
+        returncode_val = item.get("returncode", item.get("RETURNCODE", ""))
+        sid_str, serial_str = _resolve_session_pair(session_mgr, norm_user)
+
         st.session_state.monitored_records.insert(
             0,
             {
-                "log_key": item["log_key"],
-                "timestamp": item["timestamp"],
-                "username": item["username"],
-                "role": item["role"],
-                "obj_name": item["obj_name"],
-                "sql_text": item["sql_text"],
+                "log_key": str(item.get("log_key", "")),
+                "sessionid": item.get("sessionid", item.get("SESSIONID", "")),
+                "entryid": item.get("entryid", item.get("ENTRYID", "")),
+                "timestamp": ts_display,
+                "username": norm_user,
+                "role": item.get("role", ""),
+                "obj_name": item.get("obj_name", ""),
+                "returncode": returncode_val,
+                "query_frequency": final_freq,
+                "freq_rule_matched": final_freq_matched,
+                "freq_rule_status": final_freq_status,
                 "risk_level": det.risk_level,
                 "ai_prob": det.ai_prob,
                 "sid": sid_str,
                 "serial": serial_str,
+                "sql_text": item.get("sql_text", ""),
                 "reason": det.reason,
             },
         )
@@ -292,7 +376,7 @@ def _live_monitor_fragment() -> None:
     (`@st.fragment(run_every="3s")`), tuyệt đối không dùng `while True` + `time.sleep`.
     """
     try:
-        _poll_and_analyze_logs()
+        _poll_and_analyze_and_score_logs()
     except Exception as exc:
         st.warning(f"Chưa thể đồng bộ audit log từ Oracle 11g ở chu kỳ này: {exc}")
 
@@ -300,8 +384,8 @@ def _live_monitor_fragment() -> None:
     _render_stats_cards(records)
 
     st.caption(
-        f"Tự động quét mỗi 3 giây (khung gối đầu 10s) | Lần cập nhật gần nhất: "
-        f"{datetime.now().strftime('%H:%M:%S')}"
+        f"Tự động quét mỗi 3 giây (khung gối đầu 10s, luật tần suất >= {FREQ_THRESHOLD} lượt/{FREQ_WINDOW_SECONDS}s) "
+        f"| Lần cập nhật gần nhất: {datetime.now().strftime('%H:%M:%S')}"
     )
 
     if not records:
@@ -310,21 +394,52 @@ def _live_monitor_fragment() -> None:
             "Hãy chuyển sang **Tab 2: Giả lập người dùng & tấn công** hoặc chạy SQL trong SQL Developer."
         )
     else:
-        df_view = pd.DataFrame(records)[
-            [
+        df_all = pd.DataFrame(records)
+        display_cols = [
+            "timestamp",
+            "username",
+            "log_key",
+            "returncode",
+            "query_frequency",
+            "freq_rule_status",
+            "risk_level",
+            "obj_name",
+            "sid",
+            "serial",
+            "sql_text",
+            "reason",
+        ]
+        available_display_cols = [c for c in display_cols if c in df_all.columns]
+        styled_df = df_all[available_display_cols].style.apply(_style_risk_row, axis=1)
+        st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+        export_cols = [
+            c
+            for c in [
+                "log_key",
+                "sessionid",
+                "entryid",
                 "timestamp",
                 "username",
-                "role",
-                "obj_name",
+                "returncode",
+                "query_frequency",
+                "freq_rule_matched",
+                "freq_rule_status",
                 "risk_level",
-                "sid",
-                "serial",
+                "obj_name",
                 "sql_text",
                 "reason",
             ]
+            if c in df_all.columns
         ]
-        styled_df = df_view.style.apply(_style_risk_row, axis=1)
-        st.dataframe(styled_df, use_container_width=True, hide_index=True)
+        csv_data = df_all[export_cols].to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            label="Tải bảng kết quả ứng dụng (CSV) để đối chiếu Chương 3",
+            data=csv_data,
+            file_name=f"ket_qua_giam_sat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+            key="download_monitored_csv",
+        )
 
     st.divider()
     st.subheader("Xác nhận ngắt kết nối phiên vi phạm (Kill Session)")
@@ -332,7 +447,6 @@ def _live_monitor_fragment() -> None:
     if st.session_state.last_kill_message:
         st.success(st.session_state.last_kill_message)
 
-    # Liệt kê các sự kiện có SID/SERIAL# hợp lệ để quản trị viên xác nhận ngắt
     killable_candidates = [
         r
         for r in records
